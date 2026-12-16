@@ -1,0 +1,3 @@
+# local-llm-speed-check works with the Python standard library only.
+# Optional dependency for enhanced cross-platform CPU/RAM telemetry:
+# psutil>=5.9.0
