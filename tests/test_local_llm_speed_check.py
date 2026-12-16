@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -34,6 +36,7 @@ from local_llm_speed_check.runner import (
     ToolStatus,
     benchmark_ollama_model,
     detect_local_tools,
+    normalize_ollama_url,
     run_live_benchmarks,
 )
 
@@ -143,7 +146,6 @@ class TestEstimatorAndRanker(unittest.TestCase):
         self.assertEqual(rec_70b.fit_tier, FitTier.TOO_LARGE)
         self.assertEqual(rec_70b.estimated_tps, 0.0)
 
-        # Hybrid GPU+RAM on a 14B model with 8GB VRAM + 16GB RAM
         model_14b = ModelSpec(
             id="qwen2.5:14b",
             name="Qwen 2.5 14B",
@@ -162,7 +164,6 @@ class TestEstimatorAndRanker(unittest.TestCase):
         self.assertGreater(rec_14b.gpu_offload_pct, 0.0)
         self.assertLess(rec_14b.gpu_offload_pct, 100.0)
 
-        # CPU-only host
         cpu_host = HardwareInfo(
             os_name="Linux",
             os_release="6.8",
@@ -226,19 +227,50 @@ class _FakeHTTPResponse:
 
 
 class TestRunnerAndCLI(unittest.TestCase):
-    """Tests for mocked Ollama detection, live benchmarking, and CLI JSON."""
+    """Tests for Windows Ollama detection, OLLAMA_HOST normalization, live benchmarking, and CLI JSON."""
 
-    @patch("local_llm_speed_check.runner.shutil.which", return_value="/usr/local/bin/ollama")
+    def test_normalize_ollama_url(self) -> None:
+        self.assertEqual(normalize_ollama_url("0.0.0.0:11434"), "http://127.0.0.1:11434")
+        self.assertEqual(normalize_ollama_url("http://0.0.0.0"), "http://127.0.0.1:11434")
+        self.assertEqual(normalize_ollama_url("127.0.0.1:11435"), "http://127.0.0.1:11435")
+
+    @patch.dict(os.environ, {"OLLAMA_HOST": "0.0.0.0:11435"}, clear=False)
+    @patch("local_llm_speed_check.runner.shutil.which", return_value=None)
     @patch("local_llm_speed_check.runner.urllib.request.urlopen")
-    def test_mocked_ollama_detection_and_benchmark(
+    def test_detect_local_tools_respects_ollama_host_and_windows_path(
         self,
         mock_urlopen: object,
         _mock_which: object,
     ) -> None:
-        tags_payload = json.dumps({"models": [{"name": "qwen2.5:7b"}]}).encode("utf-8")
-        stream_lines = [
+        tags_payload = json.dumps({"models": [{"name": "custom-model:latest"}]}).encode("utf-8")
+        mock_urlopen.return_value = _FakeHTTPResponse([tags_payload])  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win_dir = Path(tmpdir) / "Programs" / "Ollama"
+            win_dir.mkdir(parents=True)
+            (win_dir / "ollama.exe").write_text("", encoding="utf-8")
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmpdir}, clear=False):
+                status = detect_local_tools()
+
+        self.assertTrue(status.ollama_cli)
+        self.assertTrue(status.ollama_api_reachable)
+        self.assertEqual(status.ollama_base_url, "http://127.0.0.1:11435")
+        self.assertEqual(status.ollama_models, ["custom-model:latest"])
+        called_req = mock_urlopen.call_args[0][0]  # type: ignore[attr-defined]
+        self.assertEqual(called_req.full_url, "http://127.0.0.1:11435/api/tags")
+
+    @patch.dict(os.environ, {"OLLAMA_HOST": ""}, clear=False)
+    @patch("local_llm_speed_check.runner.shutil.which", return_value="/usr/local/bin/ollama")
+    @patch("local_llm_speed_check.runner.urllib.request.urlopen")
+    def test_mocked_ollama_detection_prefers_ipv4_and_benchmarks_extra_models(
+        self,
+        mock_urlopen: object,
+        _mock_which: object,
+    ) -> None:
+        tags_payload = json.dumps({"models": [{"name": "qwen2.5:7b-instruct-q4_K_M"}, {"name": "my-custom:latest"}]}).encode("utf-8")
+        stream_qwen = [
             json.dumps({"response": "A CPU ", "done": False}).encode("utf-8") + b"\n",
-            json.dumps({"response": "cache ", "done": False}).encode("utf-8") + b"\n",
             json.dumps(
                 {
                     "response": "",
@@ -249,21 +281,47 @@ class TestRunnerAndCLI(unittest.TestCase):
             ).encode("utf-8")
             + b"\n",
         ]
+        stream_custom = [
+            json.dumps({"response": "Cache ", "done": False}).encode("utf-8") + b"\n",
+            json.dumps(
+                {
+                    "response": "",
+                    "done": True,
+                    "eval_count": 10,
+                    "eval_duration": 500_000_000,
+                }
+            ).encode("utf-8")
+            + b"\n",
+        ]
 
         mock_urlopen.side_effect = [  # type: ignore[attr-defined]
             _FakeHTTPResponse([tags_payload]),
-            _FakeHTTPResponse(stream_lines),
+            _FakeHTTPResponse(stream_qwen),
+            _FakeHTTPResponse(stream_custom),
         ]
 
         status = detect_local_tools()
-        self.assertTrue(status.ollama_cli)
         self.assertTrue(status.ollama_api_reachable)
-        self.assertEqual(status.ollama_models, ["qwen2.5:7b"])
+        self.assertEqual(status.ollama_base_url, "http://127.0.0.1:11434")
 
-        bench = benchmark_ollama_model("qwen2.5:7b")
-        self.assertEqual(bench.model_tag, "qwen2.5:7b")
-        self.assertAlmostEqual(bench.tps, 40.0, places=1)
-        self.assertGreaterEqual(bench.ttft_ms, 0.0)
+        hw = HardwareInfo(
+            os_name="Windows",
+            os_release="11",
+            architecture="AMD64",
+            cpu_model="i7",
+            physical_cores=8,
+            logical_cores=16,
+            ram_total_gb=16.0,
+            ram_free_gb=10.0,
+            disk_free_gb=100.0,
+            gpus=[GPUInfo("RTX 4060", 8.0, 7.5, "nvidia")],
+        )
+        recs = rank_models(hw, quant="Q4_K_M", context_length=8192, top=10)
+        results = run_live_benchmarks(recs, status)
+        self.assertEqual(len(results), 2)
+        qwen_rec = next(r for r in recs if r.model.ollama_tag == "qwen2.5:7b")
+        self.assertAlmostEqual(qwen_rec.measured_tps or 0.0, 40.0, places=1)
+        self.assertIsNotNone(qwen_rec.measured_ttft_ms)
 
     def test_run_live_benchmarks_skips_when_unreachable(self) -> None:
         status = ToolStatus(
@@ -303,6 +361,7 @@ class TestRunnerAndCLI(unittest.TestCase):
         data = json.loads(buf.getvalue())
         self.assertIn("hardware", data)
         self.assertIn("tools", data)
+        self.assertIn("live_benchmarks", data)
         self.assertEqual(len(data["recommendations"]), 3)
 
 

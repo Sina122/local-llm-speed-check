@@ -13,7 +13,13 @@ from local_llm_speed_check.estimator import (
     rank_models,
 )
 from local_llm_speed_check.hardware import HardwareInfo, detect_hardware
-from local_llm_speed_check.runner import ToolStatus, detect_local_tools, run_live_benchmarks
+from local_llm_speed_check.runner import (
+    DEFAULT_OLLAMA_URL,
+    LiveBenchmarkResult,
+    ToolStatus,
+    detect_local_tools,
+    run_live_benchmarks,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -55,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ollama-url",
         type=str,
-        default="http://localhost:11434",
+        default=DEFAULT_OLLAMA_URL,
         help="Ollama API base URL (default: http://localhost:11434).",
     )
     parser.add_argument(
@@ -71,6 +77,7 @@ def _format_table(
     tools: ToolStatus,
     recs: list[ModelRecommendation],
     live: bool,
+    live_results: list[LiveBenchmarkResult] | None = None,
 ) -> str:
     """Format hardware summary, tool status, and ranked model table."""
     lines: list[str] = []
@@ -138,6 +145,15 @@ def _format_table(
     lines.append("-+-".join("-" * w for w in widths))
     for row in rows:
         lines.append(fmt_row(row))
+
+    if live and live_results:
+        lines.append("")
+        lines.append("=== Live Ollama Benchmarks ===")
+        for res in live_results:
+            lines.append(
+                f"{res.model_tag}: TTFT={res.ttft_ms:.1f}ms | TPS={res.tps:.1f} ({res.eval_count} tokens)"
+            )
+
     return "\n".join(lines)
 
 
@@ -155,11 +171,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         top=args.top,
     )
 
+    live_results: list[LiveBenchmarkResult] = []
     if args.live:
-        run_live_benchmarks(
+        live_results = run_live_benchmarks(
             recommendations=recommendations,
             tool_status=tools,
-            base_url=args.ollama_url,
         )
 
     if args.json_output:
@@ -167,9 +183,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             "hardware": hardware.to_dict(),
             "tools": tools.to_dict(),
             "recommendations": [rec.to_dict() for rec in recommendations],
+            "live_benchmarks": [res.to_dict() for res in live_results],
         }
         print(json.dumps(payload, indent=2))
     else:
-        print(_format_table(hardware, tools, recommendations, live=args.live))
+        print(
+            _format_table(
+                hardware,
+                tools,
+                recommendations,
+                live=args.live,
+                live_results=live_results,
+            )
+        )
 
     return 0
